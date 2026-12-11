@@ -6,6 +6,16 @@
 //! - WASD / arrow keys: walk
 //! - Space: place a stone block (an undoable edit command)
 //! - Z: undo, Y: redo
+//! - F5: save, F9: load
+//! - Click a block in the hierarchy and move it with the inspector
+
+#[path = "diorama/editor.rs"]
+mod editor;
+
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 
 use bevy::asset::RenderAssetUsages;
 use bevy::light::CascadeShadowConfigBuilder;
@@ -14,7 +24,10 @@ use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use kamishibai::prelude::*;
 
-const HERO: [&str; 24] = [
+// Each pose has a 16-row upper body and eight rows for the legs.
+const HERO_SOUTH: [&str; 16] = [
+    "................",
+    "................",
     "................",
     ".....kkkkkk.....",
     "....khhhhhhk....",
@@ -28,17 +41,78 @@ const HERO: [&str; 24] = [
     "....kkrrrrkk....",
     "...krrrrrrrrk...",
     "..ksrrryyrrrsk..",
-    "..ksrrryyrrrsk..",
     "..kskrrrrrrksk..",
-    "...k.krrrrk.k...",
-    ".....kbbbbk.....",
-    ".....kbbbbk.....",
-    ".....kbkkbk.....",
-    ".....kbk.kbk....",
-    "....kbbk.kbbk...",
-    "....kkkk.kkkk...",
+];
+
+const HERO_NORTH: [&str; 16] = [
     "................",
     "................",
+    "................",
+    ".....kkkkkk.....",
+    "....khhhhhhk....",
+    "...khhhhhhhhk...",
+    "...khhhhhhhhk...",
+    "...khhhhhhhhk...",
+    "...khhhhhhhhk...",
+    "...khhhhhhhhk...",
+    "....khhhhhk.....",
+    ".....khhhk......",
+    "....kkrrrrkk....",
+    "...krrhrrhrrk...",
+    "..ksrrhrrhrrsk..",
+    "..kskrrrrrrksk..",
+];
+
+const HERO_EAST: [&str; 16] = [
+    "................",
+    "................",
+    "................",
+    ".....kkkkkk.....",
+    "....khhhhhhk....",
+    "....khhhhhhhk...",
+    "....khhhhhshk...",
+    "....khhhhsskk...",
+    "....khhhssksk...",
+    ".....khhsssssk..",
+    "......ksssssk...",
+    "......kssssk....",
+    ".....krrrrk.....",
+    ".....krrrrrk....",
+    ".....krsrryk....",
+    ".....krskrrk....",
+];
+
+const HERO_LEGS: [[&str; 8]; 3] = [
+    [
+        "...k.krrrrk.k...",
+        ".....kbbbbk.....",
+        ".....kbbbbk.....",
+        ".....kbkkbk.....",
+        ".....kbkkbk.....",
+        ".....kbkkbk.....",
+        "....kbbkkbbk....",
+        "....kkkkkkkk....",
+    ],
+    [
+        "...k.krrrrk.k...",
+        ".....kbbbbk.....",
+        ".....kbbbbk.....",
+        ".....kbkkbk.....",
+        "....kbbkkbbk....",
+        "....kbbkkkkk....",
+        "...kbbbk........",
+        "...kkkkk........",
+    ],
+    [
+        "...k.krrrrk.k...",
+        ".....kbbbbk.....",
+        ".....kbbbbk.....",
+        ".....kbkkbk.....",
+        "....kbbkkbbk....",
+        "....kkkkkbbk....",
+        "........kbbbk...",
+        "........kkkkk...",
+    ],
 ];
 
 const TREE: [&str; 24] = [
@@ -106,11 +180,130 @@ fn image_from_art(art: &[&str]) -> Image {
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Facing {
+    South,
+    North,
+    East,
+    West,
+}
+
+impl Facing {
+    fn from_movement(direction: Vec3) -> Option<Self> {
+        if direction == Vec3::ZERO {
+            return None;
+        }
+        // Diagonal movement uses the horizontal pose.
+        if direction.x.abs() >= direction.z.abs() {
+            return Some(if direction.x > 0.0 {
+                Self::East
+            } else {
+                Self::West
+            });
+        }
+        Some(if direction.z > 0.0 {
+            Self::South
+        } else {
+            Self::North
+        })
+    }
+
+    fn forward(self) -> Vec3 {
+        match self {
+            Self::South => Vec3::Z,
+            Self::North => Vec3::NEG_Z,
+            Self::East => Vec3::X,
+            Self::West => Vec3::NEG_X,
+        }
+    }
+
+    fn frames(self, images: &mut Assets<Image>) -> [Handle<Image>; 3] {
+        let body = match self {
+            Self::South => HERO_SOUTH,
+            Self::North => HERO_NORTH,
+            Self::East | Self::West => HERO_EAST,
+        };
+        HERO_LEGS.map(|legs| {
+            let rows: Vec<_> = body
+                .into_iter()
+                .chain(legs)
+                .map(|row| match self {
+                    Self::West => row.chars().rev().collect::<String>(),
+                    _ => row.to_owned(),
+                })
+                .collect();
+            let art: Vec<_> = rows.iter().map(String::as_str).collect();
+            images.add(image_from_art(&art))
+        })
+    }
+}
+
 #[derive(Component)]
-struct Hero;
+struct Hero {
+    facing: Facing,
+    walk_seconds: Option<f32>,
+    frames: [[Handle<Image>; 3]; 4],
+}
+
+impl Hero {
+    const STEP_SECONDS: f32 = 0.12;
+    const WALK_CYCLE: [usize; 4] = [1, 0, 2, 0];
+
+    fn new(images: &mut Assets<Image>) -> Self {
+        Self {
+            facing: Facing::South,
+            walk_seconds: None,
+            frames: [Facing::South, Facing::North, Facing::East, Facing::West]
+                .map(|facing| facing.frames(images)),
+        }
+    }
+
+    fn frame(&self) -> &Handle<Image> {
+        let frame = self.walk_seconds.map_or(0, |seconds| {
+            let step = (seconds / Self::STEP_SECONDS) as usize;
+            Self::WALK_CYCLE[step % Self::WALK_CYCLE.len()]
+        });
+        &self.frames[self.facing as usize][frame]
+    }
+
+    fn animate(&mut self, movement: Vec3, delta_seconds: f32) {
+        if let Some(facing) = Facing::from_movement(movement) {
+            self.facing = facing;
+            let cycle_seconds = Self::STEP_SECONDS * Self::WALK_CYCLE.len() as f32;
+            self.walk_seconds =
+                Some((self.walk_seconds.unwrap_or_default() + delta_seconds) % cycle_seconds);
+        } else {
+            self.walk_seconds = None;
+        }
+    }
+}
 
 #[derive(Component)]
 struct HelpText;
+
+/// Marks an axis-aligned solid cube, including cubes created by edit commands.
+#[derive(Component)]
+struct SolidBlock;
+
+/// Stable file identifier for a block from the built-in scenery.
+#[derive(Component)]
+struct BuiltInBlock(u8);
+
+/// Keeps the identity of a placed block when an undoable load recreates it.
+#[derive(Component)]
+struct PlacedBlock(Entity);
+
+#[derive(Resource)]
+struct SceneFile {
+    path: PathBuf,
+    status: String,
+}
+
+const LEGACY_SCENE_HEADER: &str = "kamishibai-diorama 1";
+const SCENE_HEADER: &str = "kamishibai-diorama 2";
+const BLOCK_SIZE: f32 = 1.0;
+const HERO_HALF_WIDTH: f32 = 0.25;
+const HERO_HEIGHT: f32 = 1.5;
 
 #[derive(Resource)]
 struct BlockAssets {
@@ -138,8 +331,23 @@ fn main() {
             brightness: 300.0,
             ..default()
         })
+        .insert_resource(SceneFile {
+            path: "diorama.txt".into(),
+            status: String::new(),
+        })
+        .add_plugins(editor::EditorPlugin)
         .add_systems(Startup, setup)
-        .add_systems(Update, (move_hero, place_blocks, undo_redo, update_help))
+        .add_systems(
+            Update,
+            (
+                move_hero,
+                place_blocks,
+                scene_file_controls,
+                undo_redo,
+                update_help,
+            )
+                .chain(),
+        )
         .run();
 }
 
@@ -163,19 +371,21 @@ fn setup(
     ));
 
     // A few blocks to give the scene some depth.
-    let block = meshes.add(Cuboid::new(1.0, 1.0, 1.0));
+    let block = meshes.add(Cuboid::new(BLOCK_SIZE, BLOCK_SIZE, BLOCK_SIZE));
     let stone = materials.add(matte(Color::srgb(0.62, 0.60, 0.58)));
     let wood = materials.add(matte(Color::srgb(0.55, 0.38, 0.24)));
-    for (x, y, z, material) in [
-        (-4.0, 0.5, -3.0, &stone),
-        (-3.0, 0.5, -3.0, &stone),
-        (-3.0, 1.5, -3.0, &stone),
-        (3.0, 0.5, -1.0, &wood),
-        (3.0, 0.5, 0.0, &wood),
-        (5.0, 0.5, 3.0, &stone),
+    for (id, x, y, z, material) in [
+        (1, -4.0, 0.5, -3.0, &stone),
+        (2, -3.0, 0.5, -3.0, &stone),
+        (3, -3.0, 1.5, -3.0, &stone),
+        (4, 3.0, 0.5, -1.0, &wood),
+        (5, 3.0, 0.5, 0.0, &wood),
+        (6, 5.0, 0.5, 3.0, &stone),
     ] {
         commands.spawn((
             Name::new("Block"),
+            SolidBlock,
+            BuiltInBlock(id),
             Mesh3d(block.clone()),
             MeshMaterial3d(material.clone()),
             Transform::from_xyz(x, y, z),
@@ -209,13 +419,14 @@ fn setup(
     }
 
     // The hero.
-    let hero = images.add(image_from_art(&HERO));
+    let hero = Hero::new(&mut images);
+    let initial_frame = hero.frame().clone();
     commands.spawn((
         Name::new("Hero"),
-        Hero,
+        hero,
         CameraTarget,
         pixel_sprite(
-            hero,
+            initial_frame,
             UVec2::new(16, 24),
             DEFAULT_PIXELS_PER_UNIT,
             &mut meshes,
@@ -272,9 +483,14 @@ fn setup(
 fn move_hero(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
-    mut hero: Query<&mut Transform, With<Hero>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut hero: Query<
+        (&mut Transform, &mut Hero, &MeshMaterial3d<StandardMaterial>),
+        Without<SolidBlock>,
+    >,
+    blocks: Query<&Transform, With<SolidBlock>>,
 ) {
-    let Ok(mut transform) = hero.single_mut() else {
+    let Ok((mut transform, mut hero, material)) = hero.single_mut() else {
         return;
     };
     let mut direction = Vec3::ZERO;
@@ -290,22 +506,67 @@ fn move_hero(
     if keys.any_pressed([KeyCode::KeyD, KeyCode::ArrowRight]) {
         direction.x += 1.0;
     }
+    let previous_position = transform.translation;
     let speed = 4.0;
-    transform.translation += direction.normalize_or_zero() * speed * time.delta_secs();
-    transform.translation = transform
-        .translation
-        .clamp(Vec3::splat(-11.0), Vec3::splat(11.0));
+    let displacement = direction.normalize_or_zero() * speed * time.delta_secs();
+    // Sweep each axis separately so diagonal movement can slide along a wall.
+    transform.translation.x = sweep_axis(previous_position, displacement.x, 0, blocks.iter());
+    transform.translation.z = sweep_axis(transform.translation, displacement.z, 2, blocks.iter());
 
-    // Face the walking direction by mirroring the sprite.
-    if direction.x != 0.0 {
-        transform.scale.x = direction.x.signum();
+    let previous_frame = hero.frame().clone();
+    let movement = if transform.translation == previous_position {
+        Vec3::ZERO
+    } else {
+        direction
+    };
+    hero.animate(movement, time.delta_secs());
+    let frame = hero.frame();
+    if *frame != previous_frame
+        && let Some(mut material) = materials.get_mut(&material.0)
+    {
+        material.base_color_texture = Some(frame.clone());
     }
+}
+
+fn sweep_axis<'a>(
+    position: Vec3,
+    displacement: f32,
+    axis: usize,
+    blocks: impl Iterator<Item = &'a Transform>,
+) -> f32 {
+    let start = position[axis];
+    if displacement == 0.0 {
+        return start;
+    }
+    let sign = displacement.signum();
+    let other_axis = 2 - axis;
+    let half_block = BLOCK_SIZE / 2.0;
+    let clearance = half_block + HERO_HALF_WIDTH;
+    let mut end = ((start + displacement).clamp(-11.0, 11.0) - start) * sign;
+
+    for block in blocks {
+        let center = block.translation;
+        if (position[other_axis] - center[other_axis]).abs() >= clearance
+            || position.y >= center.y + half_block
+            || position.y + HERO_HEIGHT <= center.y - half_block
+        {
+            continue;
+        }
+
+        let distance = (center[axis] - start) * sign;
+        // Stop at the near face. If redo put a block around the hero,
+        // allow movement away from its center so the hero can exit.
+        if distance > 0.0 {
+            end = end.min((distance - clearance).max(0.0));
+        }
+    }
+    start + end * sign
 }
 
 /// Places a block in front of the hero, as an undoable command.
 struct PlaceBlock {
     position: Vec3,
-    entity: Option<Entity>,
+    id: Option<Entity>,
 }
 
 impl EditCommand for PlaceBlock {
@@ -319,19 +580,23 @@ impl EditCommand for PlaceBlock {
     fn apply(&mut self, world: &mut World) {
         let assets = world.resource::<BlockAssets>();
         let (mesh, material) = (assets.mesh.clone(), assets.material.clone());
-        let entity = world
-            .spawn((
-                Name::new("Placed block"),
-                Mesh3d(mesh),
-                MeshMaterial3d(material),
-                Transform::from_translation(self.position),
-            ))
-            .id();
-        self.entity = Some(entity);
+        let mut entity = world.spawn((
+            Name::new("Placed block"),
+            SolidBlock,
+            Mesh3d(mesh),
+            MeshMaterial3d(material),
+            Transform::from_translation(self.position),
+        ));
+        let id = *self.id.get_or_insert(entity.id());
+        entity.insert(PlacedBlock(id));
     }
 
     fn undo(&mut self, world: &mut World) {
-        if let Some(entity) = self.entity.take() {
+        let mut blocks = world.query::<(Entity, &PlacedBlock)>();
+        if let Some((entity, _)) = blocks
+            .iter(world)
+            .find(|(_, block)| Some(block.0) == self.id)
+        {
             world.despawn(entity);
         }
     }
@@ -340,20 +605,198 @@ impl EditCommand for PlaceBlock {
 fn place_blocks(
     mut commands: Commands,
     keys: Res<ButtonInput<KeyCode>>,
-    hero: Query<&Transform, With<Hero>>,
+    hero: Query<(&Transform, &Hero)>,
 ) {
     if !keys.just_pressed(KeyCode::Space) {
         return;
     }
-    let Ok(hero) = hero.single() else {
+    let Ok((transform, hero)) = hero.single() else {
         return;
     };
-    let position =
-        (hero.translation + Vec3::new(hero.scale.x * 1.5, 0.0, 0.0)).round() + Vec3::Y * 0.5;
-    commands.edit(PlaceBlock {
-        position,
-        entity: None,
-    });
+    let position = (transform.translation + hero.facing.forward() * 1.5).round()
+        + Vec3::Y * (BLOCK_SIZE / 2.0);
+    commands.edit(PlaceBlock { position, id: None });
+}
+
+struct LoadScene {
+    built_in: BTreeMap<u8, (i32, i32)>,
+    blocks: Vec<PlaceBlock>,
+}
+
+impl LoadScene {
+    fn swap_blocks(&mut self, world: &mut World) {
+        let mut built_in = world.query::<(&BuiltInBlock, &mut Transform)>();
+        for (block, mut transform) in built_in.iter_mut(world) {
+            if let Some(coordinates) = self.built_in.get_mut(&block.0) {
+                let previous = grid_coordinates(&transform);
+                transform.translation.x = coordinates.0 as f32;
+                transform.translation.z = coordinates.1 as f32;
+                *coordinates = previous;
+            }
+        }
+
+        let mut query = world.query::<(Entity, &PlacedBlock, &Transform)>();
+        let current: Vec<_> = query
+            .iter(world)
+            .map(|(entity, block, transform)| {
+                (
+                    entity,
+                    PlaceBlock {
+                        id: Some(block.0),
+                        position: transform.translation,
+                    },
+                )
+            })
+            .collect();
+        let mut previous = Vec::with_capacity(current.len());
+        for (entity, block) in current {
+            world.despawn(entity);
+            previous.push(block);
+        }
+        for block in &mut self.blocks {
+            block.apply(world);
+        }
+        self.blocks = previous;
+    }
+}
+
+impl EditCommand for LoadScene {
+    fn label(&self) -> String {
+        "Carica diorama".into()
+    }
+
+    fn apply(&mut self, world: &mut World) {
+        self.swap_blocks(world);
+    }
+
+    fn undo(&mut self, world: &mut World) {
+        self.swap_blocks(world);
+    }
+}
+
+fn grid_coordinates(transform: &Transform) -> (i32, i32) {
+    (
+        transform.translation.x as i32,
+        transform.translation.z as i32,
+    )
+}
+
+fn save_scene(
+    path: &Path,
+    built_in: BTreeMap<u8, (i32, i32)>,
+    mut coordinates: Vec<(i32, i32)>,
+) -> io::Result<()> {
+    coordinates.sort_unstable();
+    let temporary_path = path.with_extension(format!("tmp-{}", std::process::id()));
+    let mut temporary = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary_path)?;
+    let write = (|| {
+        writeln!(temporary, "{SCENE_HEADER}")?;
+        for (id, (x, z)) in built_in {
+            writeln!(temporary, "base {id} {x} {z}")?;
+        }
+        for (x, z) in coordinates {
+            writeln!(temporary, "placed {x} {z}")?;
+        }
+        temporary.sync_all()
+    })();
+    drop(temporary);
+    let result = write.and_then(|()| fs::rename(&temporary_path, path));
+    if result.is_err() {
+        let _ = fs::remove_file(temporary_path);
+    }
+    result
+}
+
+fn load_scene(path: &Path, known_blocks: &[u8]) -> io::Result<LoadScene> {
+    let content = fs::read_to_string(path)?;
+    let mut lines = content.lines();
+    let legacy = match lines.next() {
+        Some(LEGACY_SCENE_HEADER) => true,
+        Some(SCENE_HEADER) => false,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "formato diorama sconosciuto",
+            ));
+        }
+    };
+    let mut built_in = BTreeMap::new();
+    let mut blocks = Vec::new();
+    for (index, line) in lines.enumerate() {
+        let invalid = |message| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("riga {}: {message}", index + 2),
+            )
+        };
+        let mut fields = line.split_whitespace();
+        let kind = if legacy {
+            Some("placed")
+        } else {
+            fields.next()
+        };
+        let id = match kind {
+            Some("placed") => None,
+            Some("base") => {
+                let id = fields
+                    .next()
+                    .and_then(|field| field.parse::<u8>().ok())
+                    .ok_or_else(|| invalid("identificativo del blocco di base non valido"))?;
+                if !known_blocks.contains(&id) || built_in.contains_key(&id) {
+                    return Err(invalid("blocco di base sconosciuto o duplicato"));
+                }
+                Some(id)
+            }
+            _ => return Err(invalid("tipo di blocco sconosciuto")),
+        };
+        let x = fields.next().and_then(|field| field.parse::<i32>().ok());
+        let z = fields.next().and_then(|field| field.parse::<i32>().ok());
+        let (Some(x), Some(z), None) = (x, z, fields.next()) else {
+            return Err(invalid("servono due coordinate intere (X Z)"));
+        };
+        if let Some(id) = id {
+            built_in.insert(id, (x, z));
+        } else {
+            blocks.push(PlaceBlock {
+                position: Vec3::new(x as f32, BLOCK_SIZE / 2.0, z as f32),
+                id: None,
+            });
+        }
+    }
+    Ok(LoadScene { built_in, blocks })
+}
+
+fn scene_file_controls(
+    mut commands: Commands,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut file: ResMut<SceneFile>,
+    blocks: Query<&Transform, With<PlacedBlock>>,
+    built_in: Query<(&BuiltInBlock, &Transform)>,
+) {
+    if keys.just_pressed(KeyCode::F5) {
+        let base_coordinates = built_in
+            .iter()
+            .map(|(block, transform)| (block.0, grid_coordinates(transform)))
+            .collect();
+        let coordinates = blocks.iter().map(grid_coordinates).collect();
+        file.status = match save_scene(&file.path, base_coordinates, coordinates) {
+            Ok(()) => format!("Salvato in {}", file.path.display()),
+            Err(error) => format!("Salvataggio fallito ({}): {error}", file.path.display()),
+        };
+    }
+    if keys.just_pressed(KeyCode::F9) {
+        let known_blocks: Vec<_> = built_in.iter().map(|(block, _)| block.0).collect();
+        file.status = match load_scene(&file.path, &known_blocks) {
+            Ok(scene) => {
+                commands.edit(scene);
+                format!("Caricato da {}", file.path.display())
+            }
+            Err(error) => format!("Caricamento fallito ({}): {error}", file.path.display()),
+        };
+    }
 }
 
 fn undo_redo(mut commands: Commands, keys: Res<ButtonInput<KeyCode>>) {
@@ -365,8 +808,12 @@ fn undo_redo(mut commands: Commands, keys: Res<ButtonInput<KeyCode>>) {
     }
 }
 
-fn update_help(history: Res<EditHistory>, mut text: Query<&mut Text, With<HelpText>>) {
-    if !history.is_changed() && !history.is_added() {
+fn update_help(
+    history: Res<EditHistory>,
+    file: Res<SceneFile>,
+    mut text: Query<&mut Text, With<HelpText>>,
+) {
+    if !history.is_changed() && !file.is_changed() {
         return;
     }
     let Ok(mut text) = text.single_mut() else {
@@ -378,8 +825,253 @@ fn update_help(history: Res<EditHistory>, mut text: Query<&mut Text, With<HelpTe
         .cloned()
         .unwrap_or_else(|| "-".into());
     text.0 = format!(
-        "WASD / frecce: cammina\nSpazio: piazza un blocco\nZ: annulla   Y: ripristina\n\nUltimo comando: {last}\nAnnullabili: {}   Ripristinabili: {}",
+        "WASD / frecce: cammina\nSpazio: piazza un blocco\nZ: annulla   Y: ripristina\nF5: salva   F9: carica\n\nUltimo comando: {last}\nAnnullabili: {}   Ripristinabili: {}\n{}",
         history.undo_labels().len(),
         history.redo_labels().len(),
+        file.status,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn movement_selects_cardinal_poses_with_horizontal_diagonal_priority() {
+        for (movement, facing) in [
+            (Vec3::Z, Facing::South),
+            (Vec3::NEG_Z, Facing::North),
+            (Vec3::X, Facing::East),
+            (Vec3::NEG_X, Facing::West),
+            (Vec3::X + Vec3::NEG_Z, Facing::East),
+            (Vec3::NEG_X + Vec3::Z, Facing::West),
+        ] {
+            assert_eq!(Facing::from_movement(movement), Some(facing));
+        }
+        assert_eq!(Facing::from_movement(Vec3::ZERO), None);
+    }
+
+    #[test]
+    fn walking_cycles_and_stopping_keeps_the_last_facing() {
+        let mut hero = Hero::new(&mut Assets::default());
+        let north = Facing::North as usize;
+        assert_eq!(hero.frame(), &hero.frames[Facing::South as usize][0]);
+
+        hero.animate(Vec3::NEG_Z, Hero::STEP_SECONDS * 0.5);
+        assert_eq!(hero.frame(), &hero.frames[north][1]);
+        hero.animate(Vec3::NEG_Z, Hero::STEP_SECONDS * 2.0);
+        assert_eq!(hero.frame(), &hero.frames[north][2]);
+        hero.animate(Vec3::NEG_Z, Hero::STEP_SECONDS * 2.0);
+        assert_eq!(hero.frame(), &hero.frames[north][1]);
+
+        hero.animate(Vec3::ZERO, Hero::STEP_SECONDS);
+        assert_eq!(hero.facing, Facing::North);
+        assert_eq!(hero.frame(), &hero.frames[north][0]);
+    }
+
+    #[test]
+    fn wasd_updates_the_rendered_walk_frames_in_all_four_directions() {
+        use std::time::Duration;
+
+        let hero = Hero::new(&mut Assets::default());
+        let frames = hero.frames.clone();
+        let mut materials = Assets::<StandardMaterial>::default();
+        let material = materials.add(StandardMaterial {
+            base_color_texture: Some(hero.frame().clone()),
+            ..default()
+        });
+        let mut time = Time::<()>::default();
+        time.advance_by(Duration::from_secs_f32(Hero::STEP_SECONDS * 0.5));
+
+        let mut app = App::new();
+        app.insert_resource(time)
+            .insert_resource(materials)
+            .init_resource::<ButtonInput<KeyCode>>()
+            .add_systems(Update, move_hero);
+        let entity = app
+            .world_mut()
+            .spawn((Transform::default(), hero, MeshMaterial3d(material.clone())))
+            .id();
+
+        let assert_frame = |app: &App, facing: Facing, frame: usize| {
+            let materials = app.world().resource::<Assets<StandardMaterial>>();
+            let texture = materials
+                .get(&material)
+                .unwrap()
+                .base_color_texture
+                .as_ref();
+            assert_eq!(texture, Some(&frames[facing as usize][frame]));
+        };
+        for (key, facing) in [
+            (KeyCode::KeyW, Facing::North),
+            (KeyCode::KeyS, Facing::South),
+            (KeyCode::KeyD, Facing::East),
+            (KeyCode::KeyA, Facing::West),
+        ] {
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .press(key);
+            app.update();
+            assert_frame(&app, facing, 1);
+            for _ in 0..4 {
+                app.update();
+            }
+            assert_frame(&app, facing, 2);
+
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .release(key);
+            app.update();
+            assert_frame(&app, facing, 0);
+            assert_eq!(app.world().get::<Hero>(entity).unwrap().facing, facing);
+        }
+    }
+
+    #[test]
+    fn movement_stops_at_a_block_and_slides_along_its_face() {
+        let block = Transform::from_xyz(2.0, BLOCK_SIZE / 2.0, 0.0);
+        let mut position = Vec3::ZERO;
+        position.x = sweep_axis(position, 4.0, 0, [&block].into_iter());
+        assert_eq!(position.x, 1.25);
+        position.z = sweep_axis(position, 1.0, 2, [&block].into_iter());
+        assert_eq!(position.z, 1.0);
+        assert_eq!(sweep_axis(position, 4.0, 0, [&block].into_iter()), 5.25);
+        assert_eq!(
+            sweep_axis(Vec3::new(4.0, 0.0, 0.0), -4.0, 0, [&block].into_iter()),
+            2.75
+        );
+    }
+
+    pub(super) fn block_test_app(path: PathBuf) -> (App, Entity) {
+        use std::time::Duration;
+
+        let mut time = Time::<()>::default();
+        time.advance_by(Duration::from_secs(1));
+        let mut app = App::new();
+        app.insert_resource(time)
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<EditHistory>()
+            .insert_resource(BlockAssets {
+                mesh: Handle::default(),
+                material: Handle::default(),
+            })
+            .insert_resource(SceneFile {
+                path,
+                status: String::new(),
+            })
+            .add_systems(
+                Update,
+                (move_hero, place_blocks, scene_file_controls, undo_redo).chain(),
+            );
+        let hero = app
+            .world_mut()
+            .spawn((
+                Transform::default(),
+                Hero::new(&mut Assets::default()),
+                MeshMaterial3d::<StandardMaterial>(Handle::default()),
+            ))
+            .id();
+        (app, hero)
+    }
+
+    pub(super) fn press(app: &mut App, key: KeyCode) {
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.reset_all();
+        keys.press(key);
+        app.update();
+    }
+
+    #[test]
+    fn space_undo_and_redo_update_collision_with_the_block() {
+        let (mut app, hero) = block_test_app(PathBuf::new());
+        let hero_z = |app: &App| app.world().get::<Transform>(hero).unwrap().translation.z;
+
+        press(&mut app, KeyCode::Space);
+        press(&mut app, KeyCode::KeyS);
+        assert_eq!(hero_z(&app), 1.25);
+
+        press(&mut app, KeyCode::KeyZ);
+        press(&mut app, KeyCode::KeyS);
+        assert_eq!(hero_z(&app), 5.25);
+
+        press(&mut app, KeyCode::KeyY);
+        press(&mut app, KeyCode::KeyW);
+        assert_eq!(hero_z(&app), 2.75);
+
+        // Restore the block while the hero occupies its former position.
+        press(&mut app, KeyCode::KeyZ);
+        app.world_mut()
+            .get_mut::<Transform>(hero)
+            .unwrap()
+            .translation
+            .z = 2.0;
+        press(&mut app, KeyCode::KeyY);
+        press(&mut app, KeyCode::KeyS);
+        assert_eq!(hero_z(&app), 6.0);
+        press(&mut app, KeyCode::KeyW);
+        assert_eq!(hero_z(&app), 2.75);
+    }
+
+    #[test]
+    fn saved_block_collides_after_reopening_and_load_is_undoable() {
+        let path = std::env::temp_dir().join(format!("kamishibai-test-{}.txt", std::process::id()));
+        let (mut original, _) = block_test_app(path.clone());
+        press(&mut original, KeyCode::Space);
+        press(&mut original, KeyCode::F5);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("{SCENE_HEADER}\nplaced 0 2\n")
+        );
+        drop(original);
+
+        let (mut reopened, hero) = block_test_app(path.clone());
+        // Create a different block before loading to exercise the edit history.
+        press(&mut reopened, KeyCode::KeyD);
+        press(&mut reopened, KeyCode::Space);
+        reopened
+            .world_mut()
+            .get_mut::<Transform>(hero)
+            .unwrap()
+            .translation = Vec3::ZERO;
+        press(&mut reopened, KeyCode::F9);
+        press(&mut reopened, KeyCode::KeyS);
+        assert_eq!(
+            reopened
+                .world()
+                .get::<Transform>(hero)
+                .unwrap()
+                .translation
+                .z,
+            1.25
+        );
+
+        // A bad file must leave the world and history intact.
+        fs::write(&path, format!("{SCENE_HEADER}\nplaced 1 2\nerrore\n")).unwrap();
+        press(&mut reopened, KeyCode::F9);
+        assert!(
+            reopened
+                .world()
+                .resource::<SceneFile>()
+                .status
+                .contains("riga 3")
+        );
+        let placed_blocks = |app: &mut App| {
+            let world = app.world_mut();
+            world
+                .query_filtered::<&Transform, With<PlacedBlock>>()
+                .iter(world)
+                .map(|block| block.translation)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(placed_blocks(&mut reopened), vec![Vec3::new(0.0, 0.5, 2.0)]);
+        press(&mut reopened, KeyCode::KeyZ);
+        assert_eq!(placed_blocks(&mut reopened), vec![Vec3::new(6.0, 0.5, 0.0)]);
+        press(&mut reopened, KeyCode::KeyZ);
+        assert!(placed_blocks(&mut reopened).is_empty());
+        press(&mut reopened, KeyCode::KeyY);
+        press(&mut reopened, KeyCode::KeyY);
+        assert_eq!(placed_blocks(&mut reopened), vec![Vec3::new(0.0, 0.5, 2.0)]);
+        fs::remove_file(path).unwrap();
+    }
 }

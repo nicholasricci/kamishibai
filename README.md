@@ -44,6 +44,15 @@ cargo run --example diorama
 Walk with WASD or the arrow keys, press Space to place a block, Z to undo
 and Y to redo. The first build takes a few minutes.
 
+Select a block in the hierarchy and use the inspector's X and Z buttons to
+move it one tile at a time. Z and Y undo and redo moves, including collisions.
+
+Press F5 to save block positions to `diorama.txt` in the working directory.
+After reopening the demo, press F9 to load the positions and their collisions.
+New files start with `kamishibai-diorama 2` and contain one record per block,
+either `base ID X Z` or `placed X Z`. Version 1 files still load their placed
+blocks. Use Z and Y to undo and redo a load.
+
 ```rust,no_run
 use bevy::prelude::*;
 use kamishibai::prelude::*;
