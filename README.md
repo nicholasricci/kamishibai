@@ -47,6 +47,10 @@ and Y to redo. The first build takes a few minutes.
 Select a block in the hierarchy and use the inspector's X and Z buttons to
 move it one tile at a time. Z and Y undo and redo moves, including collisions.
 
+Click **Play** or press F6 to walk through the current layout from the spawn
+point. Click **Stop** or press F6 again to return to the editor with the same
+selection and undo history. Editing and file controls are disabled during Play.
+
 Press F5 to save block positions to `diorama.txt` in the working directory.
 After reopening the demo, press F9 to load the positions and their collisions.
 New files start with `kamishibai-diorama 2` and contain one record per block,

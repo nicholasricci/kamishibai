@@ -7,6 +7,7 @@
 //! - Space: place a stone block (an undoable edit command)
 //! - Z: undo, Y: redo
 //! - F5: save, F9: load
+//! - F6: toggle Play / Stop
 //! - Click a block in the hierarchy and move it with the inspector
 
 #[path = "diorama/editor.rs"]
@@ -299,6 +300,22 @@ struct SceneFile {
     status: String,
 }
 
+#[derive(Resource, Default)]
+struct PlayMode(Option<HeroPose>);
+
+impl PlayMode {
+    fn is_playing(&self) -> bool {
+        self.0.is_some()
+    }
+}
+
+struct HeroPose {
+    transform: Transform,
+    facing: Facing,
+    walk_seconds: Option<f32>,
+}
+
+const HERO_SPAWN: Vec3 = Vec3::new(0.0, 0.0, 2.0);
 const LEGACY_SCENE_HEADER: &str = "kamishibai-diorama 1";
 const SCENE_HEADER: &str = "kamishibai-diorama 2";
 const BLOCK_SIZE: f32 = 1.0;
@@ -312,43 +329,89 @@ struct BlockAssets {
 }
 
 fn main() {
-    App::new()
-        .add_plugins((
-            DefaultPlugins
-                .set(ImagePlugin::default_nearest())
-                .set(WindowPlugin {
-                    primary_window: Some(Window {
-                        title: "Kamishibai - diorama".into(),
-                        ..default()
-                    }),
+    let mut app = App::new();
+    app.add_plugins((
+        DefaultPlugins
+            .set(ImagePlugin::default_nearest())
+            .set(WindowPlugin {
+                primary_window: Some(Window {
+                    title: "Kamishibai - diorama".into(),
                     ..default()
                 }),
-            KamishibaiPlugin,
-        ))
-        .insert_resource(ClearColor(Color::srgb(0.55, 0.70, 0.85)))
-        .insert_resource(GlobalAmbientLight {
-            color: Color::srgb(0.75, 0.80, 1.0),
-            brightness: 300.0,
-            ..default()
-        })
-        .insert_resource(SceneFile {
-            path: "diorama.txt".into(),
-            status: String::new(),
-        })
-        .add_plugins(editor::EditorPlugin)
-        .add_systems(Startup, setup)
-        .add_systems(
-            Update,
-            (
-                move_hero,
-                place_blocks,
-                scene_file_controls,
-                undo_redo,
-                update_help,
-            )
-                .chain(),
+                ..default()
+            }),
+        KamishibaiPlugin,
+    ))
+    .insert_resource(ClearColor(Color::srgb(0.55, 0.70, 0.85)))
+    .insert_resource(GlobalAmbientLight {
+        color: Color::srgb(0.75, 0.80, 1.0),
+        brightness: 300.0,
+        ..default()
+    })
+    .insert_resource(SceneFile {
+        path: "diorama.txt".into(),
+        status: String::new(),
+    })
+    .add_plugins(editor::EditorPlugin)
+    .add_systems(Startup, setup)
+    .add_systems(Update, update_help.after(undo_redo));
+    add_diorama_controls(&mut app);
+    app.run();
+}
+
+fn add_diorama_controls(app: &mut App) {
+    app.init_resource::<PlayMode>().add_systems(
+        Update,
+        (
+            play_mode_controls,
+            move_hero,
+            (place_blocks, scene_file_controls, undo_redo)
+                .chain()
+                .run_if(|mode: Res<PlayMode>| !mode.is_playing()),
         )
-        .run();
+            .chain(),
+    );
+}
+
+fn play_mode_controls(keys: Res<ButtonInput<KeyCode>>, mut commands: Commands) {
+    if keys.just_pressed(KeyCode::F6) {
+        commands.queue(toggle_play);
+    }
+}
+
+fn toggle_play(world: &mut World) {
+    world.resource_scope(|world, mut mode: Mut<PlayMode>| {
+        let mut query =
+            world.query::<(&mut Transform, &mut Hero, &MeshMaterial3d<StandardMaterial>)>();
+        let Ok((mut transform, mut hero, material)) = query.single_mut(world) else {
+            return;
+        };
+        let target_pose = if let Some(previous) = mode.0.take() {
+            previous
+        } else {
+            mode.0 = Some(HeroPose {
+                transform: *transform,
+                facing: hero.facing,
+                walk_seconds: hero.walk_seconds,
+            });
+            HeroPose {
+                transform: Transform::from_translation(HERO_SPAWN),
+                facing: Facing::South,
+                walk_seconds: None,
+            }
+        };
+        *transform = target_pose.transform;
+        hero.facing = target_pose.facing;
+        hero.walk_seconds = target_pose.walk_seconds;
+        let material = material.0.clone();
+        let frame = hero.frame().clone();
+        if let Some(mut material) = world
+            .resource_mut::<Assets<StandardMaterial>>()
+            .get_mut(&material)
+        {
+            material.base_color_texture = Some(frame);
+        }
+    });
 }
 
 fn setup(
@@ -432,7 +495,7 @@ fn setup(
             &mut meshes,
             &mut materials,
         ),
-        Transform::from_xyz(0.0, 0.0, 2.0),
+        Transform::from_translation(HERO_SPAWN),
     ));
 
     // Warm late-afternoon sun with soft shadows.
@@ -453,7 +516,7 @@ fn setup(
 
     // The diorama camera, with a bit of haze in the distance.
     commands.spawn((
-        DioramaCamera::default().bundle(Vec3::new(0.0, 0.0, 2.0)),
+        DioramaCamera::default().bundle(HERO_SPAWN),
         DistanceFog {
             color: Color::srgb(0.55, 0.70, 0.85),
             falloff: FogFalloff::Linear {
@@ -811,14 +874,19 @@ fn undo_redo(mut commands: Commands, keys: Res<ButtonInput<KeyCode>>) {
 fn update_help(
     history: Res<EditHistory>,
     file: Res<SceneFile>,
+    mode: Res<PlayMode>,
     mut text: Query<&mut Text, With<HelpText>>,
 ) {
-    if !history.is_changed() && !file.is_changed() {
+    if !history.is_changed() && !file.is_changed() && !mode.is_changed() {
         return;
     }
     let Ok(mut text) = text.single_mut() else {
         return;
     };
+    if mode.is_playing() {
+        text.0 = "Play\nWASD / frecce: cammina\nF6: torna all’editor".into();
+        return;
+    }
     let last = history
         .undo_labels()
         .last()
@@ -959,11 +1027,8 @@ mod tests {
             .insert_resource(SceneFile {
                 path,
                 status: String::new(),
-            })
-            .add_systems(
-                Update,
-                (move_hero, place_blocks, scene_file_controls, undo_redo).chain(),
-            );
+            });
+        add_diorama_controls(&mut app);
         let hero = app
             .world_mut()
             .spawn((

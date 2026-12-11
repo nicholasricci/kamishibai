@@ -2,7 +2,7 @@ use bevy::prelude::*;
 use bevy::ui_widgets::{Activate, Button, observe};
 use kamishibai::prelude::{CommandsEditExt, EditCommand};
 
-use super::{PlacedBlock, SolidBlock};
+use super::{PlacedBlock, PlayMode, SolidBlock, toggle_play};
 
 pub(super) struct EditorPlugin;
 
@@ -10,7 +10,7 @@ impl Plugin for EditorPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<EditorState>()
             .add_systems(Startup, setup)
-            .add_systems(PostUpdate, refresh_editor);
+            .add_systems(PostUpdate, (refresh_editor, refresh_play_controls));
     }
 }
 
@@ -35,6 +35,7 @@ struct HierarchyPage {
 
 #[derive(Component, Clone, Copy)]
 enum EditorAction {
+    TogglePlay,
     Select(Entity),
     Page(usize),
     Move(Vec3),
@@ -46,9 +47,28 @@ struct InspectorPosition;
 #[derive(Component)]
 struct InspectorControls;
 
+#[derive(Component)]
+struct EditPanel;
+
+#[derive(Component)]
+struct PlayButtonLabel;
+
 fn setup(mut commands: Commands) {
     commands
+        .spawn(Node {
+            position_type: PositionType::Absolute,
+            right: px(12),
+            bottom: px(12),
+            ..default()
+        })
+        .with_children(|panel| {
+            panel
+                .spawn(button(EditorAction::TogglePlay, SELECTED))
+                .with_child((PlayButtonLabel, label("Play (F6)", 16.0)));
+        });
+    commands
         .spawn((
+            EditPanel,
             Node {
                 position_type: PositionType::Absolute,
                 top: px(12),
@@ -134,12 +154,15 @@ fn activate(
     actions: Query<&EditorAction>,
     blocks: Query<(Entity, Option<&PlacedBlock>, &Transform), With<SolidBlock>>,
     mut state: ResMut<EditorState>,
+    mode: Res<PlayMode>,
     mut commands: Commands,
 ) {
     let Ok(action) = actions.get(event.entity) else {
         return;
     };
     match *action {
+        EditorAction::TogglePlay => commands.queue(toggle_play),
+        _ if mode.is_playing() => {}
         EditorAction::Select(id) => state.selected = Some(id),
         EditorAction::Page(page) => state.page = page,
         EditorAction::Move(offset) => {
@@ -156,6 +179,26 @@ fn activate(
             }
         }
     }
+}
+
+fn refresh_play_controls(
+    mode: Res<PlayMode>,
+    mut panel: Query<&mut Visibility, With<EditPanel>>,
+    mut button: Query<&mut Text, With<PlayButtonLabel>>,
+) {
+    if !mode.is_changed() {
+        return;
+    }
+    let (Ok(mut visibility), Ok(mut text)) = (panel.single_mut(), button.single_mut()) else {
+        return;
+    };
+    let (visible, caption) = if mode.is_playing() {
+        (Visibility::Hidden, "Stop (F6)")
+    } else {
+        (Visibility::Inherited, "Play (F6)")
+    };
+    visibility.set_if_neq(visible);
+    text.set_if_neq(Text::new(caption));
 }
 
 fn refresh_editor(
@@ -302,24 +345,103 @@ mod tests {
         app.world().get::<Transform>(hero).unwrap().translation.z
     }
 
+    fn click(app: &mut App, matches: fn(&EditorAction) -> bool) {
+        let world = app.world_mut();
+        let entity = world
+            .query::<(Entity, &EditorAction)>()
+            .iter(world)
+            .find(|(_, action)| matches(action))
+            .unwrap()
+            .0;
+        world.trigger(Activate { entity });
+        world.flush();
+        press(app, KeyCode::F1);
+    }
+
     fn move_selected_block_east(app: &mut App) {
-        let click = |app: &mut App, matches: fn(&EditorAction) -> bool| {
-            let world = app.world_mut();
-            let entity = world
-                .query::<(Entity, &EditorAction)>()
-                .iter(world)
-                .find(|(_, action)| matches(action))
-                .unwrap()
-                .0;
-            world.trigger(Activate { entity });
-            world.flush();
-            press(app, KeyCode::F1);
-        };
         click(app, |action| matches!(action, EditorAction::Select(_)));
         click(
             app,
             |action| matches!(action, EditorAction::Move(offset) if *offset == Vec3::X),
         );
+    }
+
+    #[test]
+    fn play_uses_edit_collisions_and_stop_preserves_the_edit_session() {
+        use crate::{HERO_SPAWN, LEGACY_SCENE_HEADER, tests::block_test_app};
+        use kamishibai::prelude::EditHistory;
+        use std::fs;
+
+        let path = std::env::temp_dir().join(format!("kamishibai-play-{}.txt", std::process::id()));
+        let saved = format!("{LEGACY_SCENE_HEADER}\n-2 2\n");
+        fs::write(&path, &saved).unwrap();
+        let (mut app, hero) = block_test_app(path.clone());
+        app.add_plugins(EditorPlugin);
+        let block = app
+            .world_mut()
+            .spawn((SolidBlock, Transform::from_xyz(-1.0, 0.5, 0.0)))
+            .id();
+        app.update();
+        move_selected_block_east(&mut app);
+        move_selected_block_east(&mut app);
+        press(&mut app, KeyCode::KeyZ);
+
+        let edit_position = Vec3::new(2.0, 0.0, 3.0);
+        app.world_mut()
+            .get_mut::<Transform>(hero)
+            .unwrap()
+            .translation = edit_position;
+        click(&mut app, |action| {
+            matches!(action, EditorAction::TogglePlay)
+        });
+        assert!(app.world().resource::<PlayMode>().is_playing());
+        assert_eq!(
+            app.world().get::<Transform>(hero).unwrap().translation,
+            HERO_SPAWN
+        );
+        press(&mut app, KeyCode::KeyW);
+        assert_eq!(
+            app.world().get::<Transform>(hero).unwrap().translation.z,
+            0.75
+        );
+
+        click(&mut app, |action| matches!(action, EditorAction::Move(_)));
+        for key in [
+            KeyCode::Space,
+            KeyCode::KeyZ,
+            KeyCode::KeyY,
+            KeyCode::F5,
+            KeyCode::F9,
+        ] {
+            press(&mut app, key);
+        }
+        let world = app.world_mut();
+        assert_eq!(
+            world
+                .query_filtered::<Entity, With<SolidBlock>>()
+                .iter(world)
+                .count(),
+            1
+        );
+        assert_eq!(world.get::<Transform>(block).unwrap().translation.x, 0.0);
+        assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+
+        press(&mut app, KeyCode::F6);
+        assert!(!app.world().resource::<PlayMode>().is_playing());
+        assert_eq!(app.world().resource::<EditorState>().selected, Some(block));
+        assert_eq!(
+            app.world().get::<Transform>(hero).unwrap().translation,
+            edit_position
+        );
+        let history = app.world().resource::<EditHistory>();
+        assert_eq!(history.undo_labels().len(), 1);
+        assert_eq!(history.redo_labels().len(), 1);
+        press(&mut app, KeyCode::KeyZ);
+        assert_eq!(
+            app.world().get::<Transform>(block).unwrap().translation.x,
+            -1.0
+        );
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
