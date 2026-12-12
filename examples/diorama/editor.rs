@@ -2,7 +2,7 @@ use bevy::prelude::*;
 use bevy::ui_widgets::{Activate, Button, observe};
 use kamishibai::prelude::{CommandsEditExt, EditCommand};
 
-use super::{PlacedBlock, PlayMode, SolidBlock, toggle_play};
+use super::{BLOCK_SIZE, PlacedBlock, PlayMode, SolidBlock, toggle_play};
 
 pub(super) struct EditorPlugin;
 
@@ -10,6 +10,7 @@ impl Plugin for EditorPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<EditorState>()
             .add_systems(Startup, setup)
+            .add_systems(Update, select_in_viewport)
             .add_systems(PostUpdate, (refresh_editor, refresh_play_controls));
     }
 }
@@ -20,9 +21,10 @@ const BUTTON: Color = Color::srgb(0.18, 0.23, 0.28);
 const SELECTED: Color = Color::srgb(0.19, 0.36, 0.47);
 
 #[derive(Resource, Default)]
-struct EditorState {
+pub(super) struct EditorState {
     selected: Option<Entity>,
     page: usize,
+    reveal_selection: bool,
 }
 
 #[derive(Component, Default, PartialEq, Eq)]
@@ -149,6 +151,46 @@ fn block_id(entity: Entity, placed: Option<&PlacedBlock>) -> Entity {
     placed.map_or(entity, |block| block.0)
 }
 
+fn select_in_viewport(
+    mut clicks: MessageReader<PointerClick>,
+    ui: Query<(), With<Node>>,
+    blocks: Query<Option<&PlacedBlock>, With<SolidBlock>>,
+    mode: Res<PlayMode>,
+    mut state: ResMut<EditorState>,
+) {
+    for click in clicks.read() {
+        if mode.is_playing() || click.button != PointerButton::Primary || ui.contains(click.entity)
+        {
+            continue;
+        }
+        state.selected = blocks
+            .get(click.entity)
+            .ok()
+            .map(|placed| block_id(click.entity, placed));
+        state.reveal_selection = state.selected.is_some();
+    }
+}
+
+pub(super) fn draw_selection(
+    state: Res<EditorState>,
+    mode: Res<PlayMode>,
+    blocks: Query<(Entity, Option<&PlacedBlock>, &Transform), With<SolidBlock>>,
+    mut gizmos: Gizmos,
+) {
+    if let Some(selected) = state.selected
+        && !mode.is_playing()
+        && let Some((_, _, transform)) = blocks
+            .iter()
+            .find(|(entity, placed, _)| block_id(*entity, *placed) == selected)
+    {
+        gizmos.cube(
+            Transform::from_translation(transform.translation)
+                .with_scale(Vec3::splat(BLOCK_SIZE * 1.02)),
+            Color::srgb(0.35, 0.85, 1.0),
+        );
+    }
+}
+
 fn activate(
     event: On<Activate>,
     actions: Query<&EditorAction>,
@@ -239,6 +281,11 @@ fn refresh_editor(
     }
 
     rows.sort_unstable_by_key(|(id, placed)| (*placed, id.index()));
+    if std::mem::take(&mut state.reveal_selection)
+        && let Some(index) = rows.iter().position(|(id, _)| Some(*id) == state.selected)
+    {
+        state.page = index / ROWS_PER_PAGE;
+    }
     let page_count = rows.len().div_ceil(ROWS_PER_PAGE).max(1);
     if state.page >= page_count {
         state.page = page_count - 1;
@@ -363,6 +410,107 @@ mod tests {
         click(
             app,
             |action| matches!(action, EditorAction::Move(offset) if *offset == Vec3::X),
+        );
+    }
+
+    #[test]
+    fn viewport_click_reveals_block_and_updates_inspector() {
+        use bevy::camera::NormalizedRenderTarget;
+        use bevy::picking::{
+            backend::HitData,
+            events::Pointer,
+            pointer::{Location, PointerId},
+        };
+        use std::time::Duration;
+
+        let (mut app, hero) = block_test_app(default());
+        app.add_plugins(EditorPlugin);
+        for x in 0..ROWS_PER_PAGE {
+            app.world_mut()
+                .spawn((SolidBlock, Transform::from_xyz(x as f32, 0.5, 2.0)));
+        }
+        let block = app
+            .world_mut()
+            .spawn((SolidBlock, Transform::from_xyz(0.0, 0.5, 4.0)))
+            .id();
+        let panel = app.world_mut().spawn(Node::default()).id();
+        let empty = app.world_mut().spawn_empty().id();
+        app.update();
+
+        let viewport_click = |app: &mut App, entity| {
+            app.world_mut().write_message(PointerClick {
+                entity,
+                pointer: Pointer::new(
+                    PointerId::Mouse,
+                    Location {
+                        target: NormalizedRenderTarget::None {
+                            width: 1280,
+                            height: 720,
+                        },
+                        position: Vec2::ZERO,
+                    },
+                ),
+                button: PointerButton::Primary,
+                hit: HitData::new(Entity::PLACEHOLDER, 1.0, None, None),
+                duration: Duration::ZERO,
+                count: 1,
+            });
+            press(app, KeyCode::F1);
+        };
+        viewport_click(&mut app, block);
+        let world = app.world_mut();
+        let list = world.query::<&HierarchyPage>().single(world).unwrap();
+        assert_eq!(list.page, 1);
+        assert_eq!(list.selected, Some(block));
+        assert_eq!(
+            world
+                .query_filtered::<&Text, With<InspectorPosition>>()
+                .single(world)
+                .unwrap()
+                .0,
+            "X 0    Y 0.5    Z 4"
+        );
+
+        viewport_click(&mut app, panel);
+        assert_eq!(app.world().resource::<EditorState>().selected, Some(block));
+        click(
+            &mut app,
+            |action| matches!(action, EditorAction::Move(offset) if *offset == Vec3::X),
+        );
+        app.world_mut()
+            .get_mut::<Transform>(hero)
+            .unwrap()
+            .translation = Vec3::Z * 3.0;
+        press(&mut app, KeyCode::KeyS);
+        assert_eq!(
+            app.world().get::<Transform>(hero).unwrap().translation.z,
+            7.0
+        );
+        press(&mut app, KeyCode::KeyZ);
+        app.world_mut()
+            .get_mut::<Transform>(hero)
+            .unwrap()
+            .translation = Vec3::Z * 3.0;
+        press(&mut app, KeyCode::KeyS);
+        assert_eq!(
+            app.world().get::<Transform>(hero).unwrap().translation.z,
+            3.25
+        );
+        press(&mut app, KeyCode::KeyY);
+        assert_eq!(
+            app.world().get::<Transform>(block).unwrap().translation.x,
+            1.0
+        );
+
+        viewport_click(&mut app, empty);
+        let world = app.world_mut();
+        assert_eq!(world.resource::<EditorState>().selected, None);
+        assert_eq!(
+            world
+                .query_filtered::<&Visibility, With<InspectorControls>>()
+                .single(world)
+                .unwrap(),
+            &Visibility::Hidden
         );
     }
 

@@ -9,6 +9,7 @@
 //! - F5: save, F9: load
 //! - F6: toggle Play / Stop
 //! - Click a block in the hierarchy and move it with the inspector
+//! - Click a block in the scene to select it
 
 #[path = "diorama/editor.rs"]
 mod editor;
@@ -341,6 +342,7 @@ fn main() {
                 ..default()
             }),
         KamishibaiPlugin,
+        MeshPickingPlugin,
     ))
     .insert_resource(ClearColor(Color::srgb(0.55, 0.70, 0.85)))
     .insert_resource(GlobalAmbientLight {
@@ -353,6 +355,7 @@ fn main() {
         status: String::new(),
     })
     .add_plugins(editor::EditorPlugin)
+    .add_systems(Update, editor::draw_selection)
     .add_systems(Startup, setup)
     .add_systems(Update, update_help.after(undo_redo));
     add_diorama_controls(&mut app);
@@ -1017,6 +1020,7 @@ mod tests {
         time.advance_by(Duration::from_secs(1));
         let mut app = App::new();
         app.insert_resource(time)
+            .add_message::<PointerClick>()
             .init_resource::<ButtonInput<KeyCode>>()
             .init_resource::<Assets<StandardMaterial>>()
             .init_resource::<EditHistory>()
