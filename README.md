@@ -44,8 +44,11 @@ cargo run --example diorama
 Walk with WASD or the arrow keys, press Space to place a block, Z to undo
 and Y to redo. The first build takes a few minutes.
 
-Select a block in the hierarchy and use the inspector's X and Z buttons to
-move it one tile at a time. Z and Y undo and redo moves, including collisions.
+Click a block in the viewport or select it in the hierarchy. The editor
+outlines the selected block and opens its hierarchy page when you select it
+from the viewport. Click empty scene space to clear the selection. Use the
+inspector's X and Z buttons to move the block one tile at a time. Z and Y undo
+and redo moves, including collisions.
 
 Click **Play** or press F6 to walk through the current layout from the spawn
 point. Click **Stop** or press F6 again to return to the editor with the same
