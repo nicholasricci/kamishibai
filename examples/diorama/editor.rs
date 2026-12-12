@@ -516,7 +516,7 @@ mod tests {
 
     #[test]
     fn play_uses_edit_collisions_and_stop_preserves_the_edit_session() {
-        use crate::{HERO_SPAWN, LEGACY_SCENE_HEADER, tests::block_test_app};
+        use crate::{DEFAULT_SPAWN, LEGACY_SCENE_HEADER, scene_point, tests::block_test_app};
         use kamishibai::prelude::EditHistory;
         use std::fs;
 
@@ -545,7 +545,7 @@ mod tests {
         assert!(app.world().resource::<PlayMode>().is_playing());
         assert_eq!(
             app.world().get::<Transform>(hero).unwrap().translation,
-            HERO_SPAWN
+            scene_point(DEFAULT_SPAWN)
         );
         press(&mut app, KeyCode::KeyW);
         assert_eq!(
@@ -642,7 +642,7 @@ mod tests {
         press(&mut original, KeyCode::F5);
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
-            format!("{SCENE_HEADER}\nbase 1 1 2\n")
+            format!("{SCENE_HEADER}\nspawn 0 2\nbase 1 1 2\n")
         );
         drop(original);
 
