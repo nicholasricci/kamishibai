@@ -63,6 +63,8 @@ to load it. Version 3 saves use `spawn X Z`, optional `goal X Z`, and the block
 records `base ID X Z` and `placed X Z`. Version 1 and 2 saves still load with
 the original spawn point. Use Z and Y to undo and redo scene edits and loads.
 
+To build and test the touch-controlled demo, see [Android setup](docs/android.md).
+
 ```rust,no_run
 use bevy::prelude::*;
 use kamishibai::prelude::*;
