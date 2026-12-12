@@ -8,6 +8,7 @@
 //! - Z: undo, Y: redo
 //! - F5: save, F9: load
 //! - F6: toggle Play / Stop
+//! - F7/F8: set the spawn point / goal at the hero’s current tile
 //! - Click a block in the hierarchy and move it with the inspector
 //! - Click a block in the scene to select it
 
@@ -302,11 +303,14 @@ struct SceneFile {
 }
 
 #[derive(Resource, Default)]
-struct PlayMode(Option<HeroPose>);
+struct PlayMode {
+    edit_pose: Option<HeroPose>,
+    goal_reached: bool,
+}
 
 impl PlayMode {
     fn is_playing(&self) -> bool {
-        self.0.is_some()
+        self.edit_pose.is_some()
     }
 }
 
@@ -316,9 +320,30 @@ struct HeroPose {
     walk_seconds: Option<f32>,
 }
 
-const HERO_SPAWN: Vec3 = Vec3::new(0.0, 0.0, 2.0);
+#[derive(Resource, Clone, Copy, PartialEq, Eq)]
+struct ExplorationLayout {
+    spawn: (i32, i32),
+    goal: Option<(i32, i32)>,
+}
+
+impl Default for ExplorationLayout {
+    fn default() -> Self {
+        Self {
+            spawn: DEFAULT_SPAWN,
+            goal: None,
+        }
+    }
+}
+
+fn scene_point((x, z): (i32, i32)) -> Vec3 {
+    Vec3::new(x as f32, 0.0, z as f32)
+}
+
+const DEFAULT_SPAWN: (i32, i32) = (0, 2);
+const GOAL_RADIUS: f32 = 0.6;
 const LEGACY_SCENE_HEADER: &str = "kamishibai-diorama 1";
-const SCENE_HEADER: &str = "kamishibai-diorama 2";
+const BLOCK_SCENE_HEADER: &str = "kamishibai-diorama 2";
+const SCENE_HEADER: &str = "kamishibai-diorama 3";
 const BLOCK_SIZE: f32 = 1.0;
 const HERO_HALF_WIDTH: f32 = 0.25;
 const HERO_HEIGHT: f32 = 1.5;
@@ -354,26 +379,37 @@ fn main() {
         path: "diorama.txt".into(),
         status: String::new(),
     })
+    .insert_resource(ExplorationLayout {
+        goal: Some((5, -1)),
+        ..default()
+    })
     .add_plugins(editor::EditorPlugin)
-    .add_systems(Update, editor::draw_selection)
+    .add_systems(Update, (editor::draw_selection, draw_exploration_points))
     .add_systems(Startup, setup)
-    .add_systems(Update, update_help.after(undo_redo));
+    .add_systems(Update, update_help.after(move_hero).after(undo_redo));
     add_diorama_controls(&mut app);
     app.run();
 }
 
 fn add_diorama_controls(app: &mut App) {
-    app.init_resource::<PlayMode>().add_systems(
-        Update,
-        (
-            play_mode_controls,
-            move_hero,
-            (place_blocks, scene_file_controls, undo_redo)
-                .chain()
-                .run_if(|mode: Res<PlayMode>| !mode.is_playing()),
-        )
-            .chain(),
-    );
+    app.init_resource::<PlayMode>()
+        .init_resource::<ExplorationLayout>()
+        .add_systems(
+            Update,
+            (
+                play_mode_controls,
+                move_hero,
+                (
+                    place_blocks,
+                    exploration_controls,
+                    scene_file_controls,
+                    undo_redo,
+                )
+                    .chain()
+                    .run_if(|mode: Res<PlayMode>| !mode.is_playing()),
+            )
+                .chain(),
+        );
 }
 
 fn play_mode_controls(keys: Res<ButtonInput<KeyCode>>, mut commands: Commands) {
@@ -383,26 +419,28 @@ fn play_mode_controls(keys: Res<ButtonInput<KeyCode>>, mut commands: Commands) {
 }
 
 fn toggle_play(world: &mut World) {
+    let spawn = scene_point(world.resource::<ExplorationLayout>().spawn);
     world.resource_scope(|world, mut mode: Mut<PlayMode>| {
         let mut query =
             world.query::<(&mut Transform, &mut Hero, &MeshMaterial3d<StandardMaterial>)>();
         let Ok((mut transform, mut hero, material)) = query.single_mut(world) else {
             return;
         };
-        let target_pose = if let Some(previous) = mode.0.take() {
+        let target_pose = if let Some(previous) = mode.edit_pose.take() {
             previous
         } else {
-            mode.0 = Some(HeroPose {
+            mode.edit_pose = Some(HeroPose {
                 transform: *transform,
                 facing: hero.facing,
                 walk_seconds: hero.walk_seconds,
             });
             HeroPose {
-                transform: Transform::from_translation(HERO_SPAWN),
+                transform: Transform::from_translation(spawn),
                 facing: Facing::South,
                 walk_seconds: None,
             }
         };
+        mode.goal_reached = false;
         *transform = target_pose.transform;
         hero.facing = target_pose.facing;
         hero.walk_seconds = target_pose.walk_seconds;
@@ -415,6 +453,100 @@ fn toggle_play(world: &mut World) {
             material.base_color_texture = Some(frame);
         }
     });
+}
+
+fn crosses_goal(goal: Vec3, start: Vec3, end: Vec3) -> bool {
+    let closest = goal.clamp(start.min(end), start.max(end));
+    closest.distance_squared(goal) <= GOAL_RADIUS * GOAL_RADIUS
+}
+
+fn draw_exploration_points(
+    mode: Res<PlayMode>,
+    layout: Res<ExplorationLayout>,
+    mut gizmos: Gizmos,
+) {
+    let ring = |point, height| {
+        Isometry3d::new(
+            scene_point(point) + Vec3::Y * height,
+            Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+        )
+    };
+    if !mode.is_playing() {
+        gizmos.circle(
+            ring(layout.spawn, 0.035),
+            0.42,
+            Color::srgb(0.45, 0.85, 1.0),
+        );
+    }
+    if let Some(goal) = layout.goal {
+        let color = Color::srgb(1.0, 0.8, 0.22);
+        gizmos.circle(ring(goal, 0.035), GOAL_RADIUS, color);
+        gizmos.line(scene_point(goal), scene_point(goal) + Vec3::Y * 0.9, color);
+        gizmos.sphere(
+            Isometry3d::from_translation(scene_point(goal) + Vec3::Y * 0.9),
+            0.16,
+            color,
+        );
+    }
+}
+
+struct SetExplorationLayout {
+    label: &'static str,
+    layout: ExplorationLayout,
+}
+
+impl EditCommand for SetExplorationLayout {
+    fn label(&self) -> String {
+        self.label.into()
+    }
+
+    fn apply(&mut self, world: &mut World) {
+        std::mem::swap(
+            &mut self.layout,
+            &mut *world.resource_mut::<ExplorationLayout>(),
+        );
+    }
+
+    fn undo(&mut self, world: &mut World) {
+        self.apply(world);
+    }
+}
+
+fn exploration_controls(
+    keys: Res<ButtonInput<KeyCode>>,
+    layout: Res<ExplorationLayout>,
+    hero: Query<&Transform, With<Hero>>,
+    mut commands: Commands,
+) {
+    let set_spawn = keys.just_pressed(KeyCode::F7);
+    let set_goal = keys.just_pressed(KeyCode::F8);
+    if !(set_spawn || set_goal) {
+        return;
+    }
+    let Ok(hero) = hero.single() else {
+        return;
+    };
+    let position = (
+        hero.translation.x.round() as i32,
+        hero.translation.z.round() as i32,
+    );
+    let mut next = *layout;
+    if set_spawn {
+        next.spawn = position;
+    }
+    if set_goal {
+        next.goal = Some(position);
+    }
+    if next != *layout {
+        commands.edit(SetExplorationLayout {
+            layout: next,
+            label: match (set_spawn, set_goal) {
+                (true, true) => "Imposta partenza e obiettivo",
+                (true, false) => "Imposta partenza",
+                _ => "Imposta obiettivo",
+            },
+        });
+    }
 }
 
 fn setup(
@@ -498,7 +630,7 @@ fn setup(
             &mut meshes,
             &mut materials,
         ),
-        Transform::from_translation(HERO_SPAWN),
+        Transform::from_translation(scene_point(DEFAULT_SPAWN)),
     ));
 
     // Warm late-afternoon sun with soft shadows.
@@ -519,7 +651,7 @@ fn setup(
 
     // The diorama camera, with a bit of haze in the distance.
     commands.spawn((
-        DioramaCamera::default().bundle(HERO_SPAWN),
+        DioramaCamera::default().bundle(scene_point(DEFAULT_SPAWN)),
         DistanceFog {
             color: Color::srgb(0.55, 0.70, 0.85),
             falloff: FogFalloff::Linear {
@@ -555,6 +687,8 @@ fn move_hero(
         Without<SolidBlock>,
     >,
     blocks: Query<&Transform, With<SolidBlock>>,
+    layout: Res<ExplorationLayout>,
+    mut mode: ResMut<PlayMode>,
 ) {
     let Ok((mut transform, mut hero, material)) = hero.single_mut() else {
         return;
@@ -577,7 +711,20 @@ fn move_hero(
     let displacement = direction.normalize_or_zero() * speed * time.delta_secs();
     // Sweep each axis separately so diagonal movement can slide along a wall.
     transform.translation.x = sweep_axis(previous_position, displacement.x, 0, blocks.iter());
-    transform.translation.z = sweep_axis(transform.translation, displacement.z, 2, blocks.iter());
+    let after_x = transform.translation;
+    transform.translation.z = sweep_axis(after_x, displacement.z, 2, blocks.iter());
+
+    if mode.is_playing()
+        && !mode.goal_reached
+        && let Some(goal) = layout.goal
+    {
+        let goal = scene_point(goal);
+        if crosses_goal(goal, previous_position, after_x)
+            || crosses_goal(goal, after_x, transform.translation)
+        {
+            mode.goal_reached = true;
+        }
+    }
 
     let previous_frame = hero.frame().clone();
     let movement = if transform.translation == previous_position {
@@ -685,12 +832,17 @@ fn place_blocks(
 }
 
 struct LoadScene {
+    exploration: ExplorationLayout,
     built_in: BTreeMap<u8, (i32, i32)>,
     blocks: Vec<PlaceBlock>,
 }
 
 impl LoadScene {
-    fn swap_blocks(&mut self, world: &mut World) {
+    fn swap_scene(&mut self, world: &mut World) {
+        std::mem::swap(
+            &mut self.exploration,
+            &mut *world.resource_mut::<ExplorationLayout>(),
+        );
         let mut built_in = world.query::<(&BuiltInBlock, &mut Transform)>();
         for (block, mut transform) in built_in.iter_mut(world) {
             if let Some(coordinates) = self.built_in.get_mut(&block.0) {
@@ -732,11 +884,11 @@ impl EditCommand for LoadScene {
     }
 
     fn apply(&mut self, world: &mut World) {
-        self.swap_blocks(world);
+        self.swap_scene(world);
     }
 
     fn undo(&mut self, world: &mut World) {
-        self.swap_blocks(world);
+        self.swap_scene(world);
     }
 }
 
@@ -749,6 +901,7 @@ fn grid_coordinates(transform: &Transform) -> (i32, i32) {
 
 fn save_scene(
     path: &Path,
+    exploration: ExplorationLayout,
     built_in: BTreeMap<u8, (i32, i32)>,
     mut coordinates: Vec<(i32, i32)>,
 ) -> io::Result<()> {
@@ -760,6 +913,11 @@ fn save_scene(
         .open(&temporary_path)?;
     let write = (|| {
         writeln!(temporary, "{SCENE_HEADER}")?;
+        let (x, z) = exploration.spawn;
+        writeln!(temporary, "spawn {x} {z}")?;
+        if let Some((x, z)) = exploration.goal {
+            writeln!(temporary, "goal {x} {z}")?;
+        }
         for (id, (x, z)) in built_in {
             writeln!(temporary, "base {id} {x} {z}")?;
         }
@@ -779,9 +937,10 @@ fn save_scene(
 fn load_scene(path: &Path, known_blocks: &[u8]) -> io::Result<LoadScene> {
     let content = fs::read_to_string(path)?;
     let mut lines = content.lines();
-    let legacy = match lines.next() {
-        Some(LEGACY_SCENE_HEADER) => true,
-        Some(SCENE_HEADER) => false,
+    let version = match lines.next() {
+        Some(LEGACY_SCENE_HEADER) => 1,
+        Some(BLOCK_SCENE_HEADER) => 2,
+        Some(SCENE_HEADER) => 3,
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -789,6 +948,8 @@ fn load_scene(path: &Path, known_blocks: &[u8]) -> io::Result<LoadScene> {
             ));
         }
     };
+    let mut spawn = None;
+    let mut goal = None;
     let mut built_in = BTreeMap::new();
     let mut blocks = Vec::new();
     for (index, line) in lines.enumerate() {
@@ -799,13 +960,14 @@ fn load_scene(path: &Path, known_blocks: &[u8]) -> io::Result<LoadScene> {
             )
         };
         let mut fields = line.split_whitespace();
-        let kind = if legacy {
+        let kind = if version == 1 {
             Some("placed")
         } else {
             fields.next()
         };
         let id = match kind {
             Some("placed") => None,
+            Some("spawn" | "goal") if version == 3 => None,
             Some("base") => {
                 let id = fields
                     .next()
@@ -823,16 +985,40 @@ fn load_scene(path: &Path, known_blocks: &[u8]) -> io::Result<LoadScene> {
         let (Some(x), Some(z), None) = (x, z, fields.next()) else {
             return Err(invalid("servono due coordinate intere (X Z)"));
         };
-        if let Some(id) = id {
-            built_in.insert(id, (x, z));
-        } else {
-            blocks.push(PlaceBlock {
-                position: Vec3::new(x as f32, BLOCK_SIZE / 2.0, z as f32),
-                id: None,
-            });
+        match kind {
+            Some("spawn" | "goal") => {
+                if !(-11..=11).contains(&x) || !(-11..=11).contains(&z) {
+                    return Err(invalid("punto fuori dal diorama"));
+                }
+                let point = if kind == Some("spawn") {
+                    &mut spawn
+                } else {
+                    &mut goal
+                };
+                if point.replace((x, z)).is_some() {
+                    return Err(invalid("punto duplicato"));
+                }
+            }
+            _ => {
+                if let Some(id) = id {
+                    built_in.insert(id, (x, z));
+                } else {
+                    blocks.push(PlaceBlock {
+                        position: Vec3::new(x as f32, BLOCK_SIZE / 2.0, z as f32),
+                        id: None,
+                    });
+                }
+            }
         }
     }
-    Ok(LoadScene { built_in, blocks })
+    Ok(LoadScene {
+        exploration: ExplorationLayout {
+            spawn: spawn.unwrap_or(DEFAULT_SPAWN),
+            goal,
+        },
+        built_in,
+        blocks,
+    })
 }
 
 fn scene_file_controls(
@@ -841,6 +1027,7 @@ fn scene_file_controls(
     mut file: ResMut<SceneFile>,
     blocks: Query<&Transform, With<PlacedBlock>>,
     built_in: Query<(&BuiltInBlock, &Transform)>,
+    exploration: Res<ExplorationLayout>,
 ) {
     if keys.just_pressed(KeyCode::F5) {
         let base_coordinates = built_in
@@ -848,7 +1035,7 @@ fn scene_file_controls(
             .map(|(block, transform)| (block.0, grid_coordinates(transform)))
             .collect();
         let coordinates = blocks.iter().map(grid_coordinates).collect();
-        file.status = match save_scene(&file.path, base_coordinates, coordinates) {
+        file.status = match save_scene(&file.path, *exploration, base_coordinates, coordinates) {
             Ok(()) => format!("Salvato in {}", file.path.display()),
             Err(error) => format!("Salvataggio fallito ({}): {error}", file.path.display()),
         };
@@ -887,7 +1074,12 @@ fn update_help(
         return;
     };
     if mode.is_playing() {
-        text.0 = "Play\nWASD / frecce: cammina\nF6: torna all’editor".into();
+        let status = if mode.goal_reached {
+            "Obiettivo raggiunto!"
+        } else {
+            "Play"
+        };
+        text.0 = format!("{status}\nWASD / frecce: cammina\nF6: torna all’editor");
         return;
     }
     let last = history
@@ -896,7 +1088,7 @@ fn update_help(
         .cloned()
         .unwrap_or_else(|| "-".into());
     text.0 = format!(
-        "WASD / frecce: cammina\nSpazio: piazza un blocco\nZ: annulla   Y: ripristina\nF5: salva   F9: carica\n\nUltimo comando: {last}\nAnnullabili: {}   Ripristinabili: {}\n{}",
+        "WASD / frecce: cammina\nSpazio: piazza un blocco\nZ: annulla   Y: ripristina\nF5: salva   F9: carica\nF7: imposta partenza   F8: imposta obiettivo\n\nUltimo comando: {last}\nAnnullabili: {}   Ripristinabili: {}\n{}",
         history.undo_labels().len(),
         history.redo_labels().len(),
         file.status,
@@ -958,6 +1150,8 @@ mod tests {
         app.insert_resource(time)
             .insert_resource(materials)
             .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ExplorationLayout>()
+            .init_resource::<PlayMode>()
             .add_systems(Update, move_hero);
         let entity = app
             .world_mut()
@@ -1083,6 +1277,98 @@ mod tests {
     }
 
     #[test]
+    fn exploration_route_survives_reopen_and_completes_after_walking_around_a_block() {
+        let path =
+            std::env::temp_dir().join(format!("kamishibai-exploration-{}.txt", std::process::id()));
+        let (mut original, hero) = block_test_app(path.clone());
+        press(&mut original, KeyCode::F7);
+        press(&mut original, KeyCode::Space);
+        original
+            .world_mut()
+            .get_mut::<Transform>(hero)
+            .unwrap()
+            .translation = Vec3::Z * 4.0;
+        press(&mut original, KeyCode::F8);
+        press(&mut original, KeyCode::KeyZ);
+        assert!(
+            original
+                .world()
+                .resource::<ExplorationLayout>()
+                .goal
+                .is_none()
+        );
+        press(&mut original, KeyCode::KeyY);
+        press(&mut original, KeyCode::F5);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("{SCENE_HEADER}\nspawn 0 0\ngoal 0 4\nplaced 0 2\n")
+        );
+        drop(original);
+
+        let (mut reopened, hero) = block_test_app(path.clone());
+        reopened.add_systems(Update, update_help.after(move_hero).after(undo_redo));
+        let hud = reopened.world_mut().spawn((HelpText, Text::new(""))).id();
+        let layout = ExplorationLayout {
+            spawn: (0, 0),
+            goal: Some((0, 4)),
+        };
+        press(&mut reopened, KeyCode::F9);
+        assert!(*reopened.world().resource::<ExplorationLayout>() == layout);
+        let edit_position = Vec3::X * 2.0;
+        reopened
+            .world_mut()
+            .get_mut::<Transform>(hero)
+            .unwrap()
+            .translation = edit_position;
+        press(&mut reopened, KeyCode::F6);
+        assert_eq!(
+            reopened.world().get::<Transform>(hero).unwrap().translation,
+            Vec3::ZERO
+        );
+        press(&mut reopened, KeyCode::KeyS);
+        assert_eq!(
+            reopened
+                .world()
+                .get::<Transform>(hero)
+                .unwrap()
+                .translation
+                .z,
+            1.25
+        );
+        assert!(!reopened.world().resource::<PlayMode>().goal_reached);
+        for key in [KeyCode::KeyD, KeyCode::KeyS, KeyCode::KeyA, KeyCode::KeyW] {
+            press(&mut reopened, key);
+        }
+        assert!(reopened.world().resource::<PlayMode>().goal_reached);
+        assert!(
+            reopened
+                .world()
+                .get::<Text>(hud)
+                .unwrap()
+                .0
+                .contains("Obiettivo raggiunto")
+        );
+        press(&mut reopened, KeyCode::F6);
+        assert!(!reopened.world().resource::<PlayMode>().goal_reached);
+        assert_eq!(
+            reopened.world().get::<Transform>(hero).unwrap().translation,
+            edit_position
+        );
+        assert!(*reopened.world().resource::<ExplorationLayout>() == layout);
+
+        fs::write(&path, format!("{BLOCK_SCENE_HEADER}\nplaced 0 2\n")).unwrap();
+        press(&mut reopened, KeyCode::F9);
+        assert!(*reopened.world().resource::<ExplorationLayout>() == ExplorationLayout::default());
+        press(&mut reopened, KeyCode::F6);
+        assert_eq!(
+            reopened.world().get::<Transform>(hero).unwrap().translation,
+            scene_point(DEFAULT_SPAWN)
+        );
+        assert!(!reopened.world().resource::<PlayMode>().goal_reached);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn saved_block_collides_after_reopening_and_load_is_undoable() {
         let path = std::env::temp_dir().join(format!("kamishibai-test-{}.txt", std::process::id()));
         let (mut original, _) = block_test_app(path.clone());
@@ -1090,7 +1376,7 @@ mod tests {
         press(&mut original, KeyCode::F5);
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
-            format!("{SCENE_HEADER}\nplaced 0 2\n")
+            format!("{SCENE_HEADER}\nspawn 0 2\nplaced 0 2\n")
         );
         drop(original);
 

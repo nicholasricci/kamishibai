@@ -54,11 +54,14 @@ Click **Play** or press F6 to walk through the current layout from the spawn
 point. Click **Stop** or press F6 again to return to the editor with the same
 selection and undo history. Editing and file controls are disabled during Play.
 
-Press F5 to save block positions to `diorama.txt` in the working directory.
-After reopening the demo, press F9 to load the positions and their collisions.
-New files start with `kamishibai-diorama 2` and contain one record per block,
-either `base ID X Z` or `placed X Z`. Version 1 files still load their placed
-blocks. Use Z and Y to undo and redo a load.
+In Edit mode, walk to a tile and press F7 to set the spawn point or F8 to set
+the goal. The editor marks the spawn in blue and the goal in gold. Reach the
+gold marker in Play to complete the route.
+
+Press F5 to save the scene to `diorama.txt` in the working directory and F9
+to load it. Version 3 saves use `spawn X Z`, optional `goal X Z`, and the block
+records `base ID X Z` and `placed X Z`. Version 1 and 2 saves still load with
+the original spawn point. Use Z and Y to undo and redo scene edits and loads.
 
 ```rust,no_run
 use bevy::prelude::*;
