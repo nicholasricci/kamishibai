@@ -21,6 +21,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use bevy::asset::RenderAssetUsages;
+use bevy::ecs::system::SystemParam;
 use bevy::light::CascadeShadowConfigBuilder;
 use bevy::pbr::{DistanceFog, FogFalloff};
 use bevy::prelude::*;
@@ -354,7 +355,12 @@ struct BlockAssets {
     material: Handle<StandardMaterial>,
 }
 
+#[cfg(not(target_os = "android"))]
 fn main() {
+    run();
+}
+
+pub(crate) fn run() {
     let mut app = App::new();
     app.add_plugins((
         DefaultPlugins
@@ -367,7 +373,6 @@ fn main() {
                 ..default()
             }),
         KamishibaiPlugin,
-        MeshPickingPlugin,
     ))
     .insert_resource(ClearColor(Color::srgb(0.55, 0.70, 0.85)))
     .insert_resource(GlobalAmbientLight {
@@ -383,11 +388,19 @@ fn main() {
         goal: Some((5, -1)),
         ..default()
     })
-    .add_plugins(editor::EditorPlugin)
-    .add_systems(Update, (editor::draw_selection, draw_exploration_points))
+    .add_systems(Update, draw_exploration_points)
     .add_systems(Startup, setup)
     .add_systems(Update, update_help.after(move_hero).after(undo_redo));
     add_diorama_controls(&mut app);
+    if cfg!(target_os = "android") {
+        app.add_systems(
+            Startup,
+            (|mut commands: Commands| commands.queue(toggle_play)).after(setup),
+        );
+    } else {
+        app.add_plugins((MeshPickingPlugin, editor::EditorPlugin))
+            .add_systems(Update, editor::draw_selection);
+    }
     app.run();
 }
 
@@ -413,7 +426,7 @@ fn add_diorama_controls(app: &mut App) {
 }
 
 fn play_mode_controls(keys: Res<ButtonInput<KeyCode>>, mut commands: Commands) {
-    if keys.just_pressed(KeyCode::F6) {
+    if !cfg!(target_os = "android") && keys.just_pressed(KeyCode::F6) {
         commands.queue(toggle_play);
     }
 }
@@ -678,9 +691,15 @@ fn setup(
     ));
 }
 
+#[derive(SystemParam)]
+struct MovementInput<'w> {
+    keys: Res<'w, ButtonInput<KeyCode>>,
+    touches: Res<'w, Touches>,
+}
+
 fn move_hero(
     time: Res<Time>,
-    keys: Res<ButtonInput<KeyCode>>,
+    input: MovementInput,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut hero: Query<
         (&mut Transform, &mut Hero, &MeshMaterial3d<StandardMaterial>),
@@ -693,6 +712,7 @@ fn move_hero(
     let Ok((mut transform, mut hero, material)) = hero.single_mut() else {
         return;
     };
+    let keys = &input.keys;
     let mut direction = Vec3::ZERO;
     if keys.any_pressed([KeyCode::KeyW, KeyCode::ArrowUp]) {
         direction.z -= 1.0;
@@ -705,6 +725,14 @@ fn move_hero(
     }
     if keys.any_pressed([KeyCode::KeyD, KeyCode::ArrowRight]) {
         direction.x += 1.0;
+    }
+    if mode.is_playing()
+        && let Some(touch) = input.touches.iter().min_by_key(|touch| touch.id())
+    {
+        let drag = touch.position() - touch.start_position();
+        if drag.length_squared() >= 12.0_f32.powi(2) {
+            direction = Vec3::new(drag.x, 0.0, drag.y);
+        }
     }
     let previous_position = transform.translation;
     let speed = 4.0;
@@ -1079,7 +1107,11 @@ fn update_help(
         } else {
             "Play"
         };
-        text.0 = format!("{status}\nWASD / frecce: cammina\nF6: torna all’editor");
+        text.0 = if cfg!(target_os = "android") {
+            format!("{status}\nTrascina e tieni premuto per camminare")
+        } else {
+            format!("{status}\nWASD / frecce: cammina\nF6: torna all’editor")
+        };
         return;
     }
     let last = history
@@ -1150,6 +1182,7 @@ mod tests {
         app.insert_resource(time)
             .insert_resource(materials)
             .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<Touches>()
             .init_resource::<ExplorationLayout>()
             .init_resource::<PlayMode>()
             .add_systems(Update, move_hero);
@@ -1216,6 +1249,7 @@ mod tests {
         app.insert_resource(time)
             .add_message::<PointerClick>()
             .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<Touches>()
             .init_resource::<Assets<StandardMaterial>>()
             .init_resource::<EditHistory>()
             .insert_resource(BlockAssets {
@@ -1243,6 +1277,42 @@ mod tests {
         keys.reset_all();
         keys.press(key);
         app.update();
+    }
+
+    #[test]
+    fn touch_drag_moves_the_hero_until_collision_and_stops_on_release() {
+        use bevy::input::touch::{TouchInput, TouchPhase, touch_screen_input_system};
+
+        let (mut app, hero) = block_test_app(PathBuf::new());
+        app.add_message::<TouchInput>()
+            .add_systems(PreUpdate, touch_screen_input_system);
+        app.world_mut()
+            .spawn((SolidBlock, Transform::from_xyz(0.0, 0.5, 4.0)));
+        press(&mut app, KeyCode::F6);
+        let origin = Vec2::new(100.0, 100.0);
+        let touch = |app: &mut App, phase, position| {
+            app.world_mut().write_message(TouchInput {
+                phase,
+                position,
+                window: Entity::PLACEHOLDER,
+                force: None,
+                id: 0,
+            });
+            press(app, KeyCode::F1);
+        };
+        let position = |app: &App| app.world().get::<Transform>(hero).unwrap().translation;
+        touch(&mut app, TouchPhase::Started, origin);
+        touch(&mut app, TouchPhase::Moved, origin + Vec2::Y * 4.0);
+        assert_eq!(position(&app), scene_point(DEFAULT_SPAWN));
+        touch(&mut app, TouchPhase::Moved, origin + Vec2::Y * 50.0);
+        assert_eq!(position(&app).z, 3.25);
+        press(&mut app, KeyCode::F1);
+        assert_eq!(position(&app).z, 3.25);
+        touch(&mut app, TouchPhase::Moved, origin + Vec2::X * 50.0);
+        assert_eq!(position(&app).x, 4.0);
+        touch(&mut app, TouchPhase::Ended, origin + Vec2::X * 50.0);
+        press(&mut app, KeyCode::F1);
+        assert_eq!(position(&app), Vec3::new(4.0, 0.0, 3.25));
     }
 
     #[test]

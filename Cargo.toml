@@ -12,7 +12,34 @@ categories = ["game-engines", "game-development"]
 exclude = [".github/", "CLAUDE.md", "docs/"]
 
 [dependencies]
-bevy = "0.20.1"
+bevy = { version = "0.20.1", default-features = false, features = ["3d", "ui"] }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+bevy = { version = "0.20.1", default-features = false, features = ["2d", "audio"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+bevy = { version = "0.20.1", default-features = false, features = ["android-native-activity"] }
+
+[[example]]
+name = "diorama-android"
+path = "examples/diorama/android.rs"
+crate-type = ["cdylib"]
+
+[package.metadata.android]
+package = "io.github.nicholasricci.kamishibai"
+apk_name = "kamishibai-diorama"
+build_targets = ["aarch64-linux-android", "x86_64-linux-android"]
+
+[package.metadata.android.sdk]
+min_sdk_version = 26
+target_sdk_version = 35
+
+[package.metadata.android.application]
+label = "Kamishibai Diorama"
+
+[package.metadata.android.application.activity]
+orientation = "landscape"
+exported = true
 
 # Bevy is slow in plain debug builds: optimize dependencies, keep our code
 # quick to compile. See https://bevy.org/learn/quick-start/getting-started/setup/
